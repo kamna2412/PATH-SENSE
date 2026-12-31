@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PathSense</title>
+<link href="https://fonts.googleapis.com/css2?family=Oxanium:wght@200;400;600&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#01040a;color:#e8fbff;font-family:Oxanium,system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+video{position:fixed;width:2px;height:2px;opacity:0}
+header{position:fixed;top:calc(env(safe-area-inset-top) + 14px);left:20px;right:20px;display:flex;justify-content:space-between;font-size:13px;letter-spacing:.35em;color:#6ff6ff}
+footer{position:fixed;left:0;right:0;bottom:0;padding:40px 20px calc(env(safe-area-inset-bottom) + 14px);background:linear-gradient(#0000,#01040ae6 45%);text-align:center}
+#read{font-size:64px;font-weight:200;line-height:1.1;color:#6ff6ff;text-shadow:0 0 24px currentColor}
+#msg{font-size:14px;color:#9ab8c4;min-height:2.6em;margin:4px 0 12px}
+nav,#panel{display:flex;gap:8px;flex-wrap:wrap}
+#panel{margin-bottom:10px}#panel[hidden]{display:none}
+button,select,input{flex:1;min-width:0;padding:13px 6px;font:400 15px Oxanium,system-ui,sans-serif;background:#01040a99;color:#e8fbff;border:1px solid #6ff6ff66;border-radius:2px}
+#go{border-color:#ff2bd6;color:#ff8ae8;box-shadow:0 0 14px #ff2bd655}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video><canvas id="gl"></canvas><canvas id="c"></canvas>
+<header><span>PATHSENSE</span><span id="state">OFFLINE</span></header>
+<footer>
+<div id="read">ready</div>
+<div id="msg" aria-live="polite">Tap Start. Walk slowly, with your partner beside you.</div>
+<div id="panel" hidden><select id="obj" aria-label="Object"><option>chair</option><option>person</option><option>backpack</option><option>bottle</option><option>suitcase</option></select>
+<input id="ht" type="number" inputmode="numeric" placeholder="height in cm" aria-label="Real height in cm"><button id="meas">Measure at 2 m</button></div>
+<nav><button id="go">Start</button><button id="cal">Calibrate</button><button id="lim">Stop at 60 cm</button></nav>
+</footer>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),v=$('v'),c=$('c'),g=c.getContext('2d'),glc=$('gl'),gl=glc.getContext('webgl');
+const SIZE={person:[1.65,.5],chair:[.9,.5],bench:[.85,1.4],backpack:[.45,.35],suitcase:[.65,.45],bottle:[.25,.08],'potted plant':[.5,.35],bicycle:[1,1.6],motorcycle:[1.1,1.9],car:[1.5,2.5],dog:[.55,.7],couch:[.85,1.8],'dining table':[.75,1.2],tv:[.6,1],refrigerator:[1.7,.7]};
+let F=.74,model,ac,on=false,list=[],near=null,seen=0,frame=0,samples=null,blocked=false,dull=0,limit=.6,zone=0,said='',saidAt=0;
+try{const m=JSON.parse(localStorage.getItem('ps_cal'));F=m.F;SIZE[m.n][0]=m.H}catch(e){}
+
+const col=d=>d<=limit?'#ff2b55':d<=2?'#ffb13d':'#6ff6ff';
+const dist=d=>d<1?Math.round(d*20)*5+' cm':d.toFixed(1)+' m';
+const spoken=d=>d<1?Math.round(d*10)*10+' centimetres':d.toFixed(1)+' metres';
+function tone(f,when){const o=ac.createOscillator(),a=ac.createGain(),t=ac.currentTime+when;o.frequency.value=f;
+  a.gain.setValueAtTime(0,t);a.gain.linearRampToValueAtTime(.12,t+.02);a.gain.exponentialRampToValueAtTime(.001,t+.25);
+  o.connect(a);a.connect(ac.destination);o.start(t);o.stop(t+.3)}
+function say(text){if(!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.rate=1.1;speechSynthesis.speak(u)}
+
+function estimate(o){
+  const W=v.videoWidth,H=v.videoHeight,[x,y,w,h]=o.bbox,[rh,rw]=SIZE[o.class],f=F*Math.max(W,H);
+  const cut=y<6||y+h>H-6;
+  let d=rh*f/h;
+  if(cut)d=Math.min(d,rw*f/w);
+  if(w>W*.85&&h>H*.6)d=Math.min(d,.5); // fills the view: very close
+  return{name:o.class,d,x,y,w,h,cut,path:x<W*.7&&x+w>W*.3};
+}
+
+async function scan(){
+  try{
+    const found=(await model.detect(v,8,.5)).filter(o=>SIZE[o.class]).map(estimate),now=performance.now();
+    frame=now;
+    for(const o of found){const p=list.find(q=>q.name===o.name&&Math.abs(q.x+q.w/2-o.x-o.w/2)<v.videoWidth*.2);
+      if(p){o.d=p.d*.4+o.d*.6;o.box=p.box}}
+    list=found;
+    if(samples){const o=found.find(q=>q.name===$('obj').value&&!q.cut);
+      if(o)samples.push(o.h/Math.max(v.videoWidth,v.videoHeight));
+      $('msg').textContent='Measuring '+samples.length+' of 15. Hold still.';
+      if(samples.length>=15){const n=$('obj').value,H=+$('ht').value/100;samples.sort((a,b)=>a-b);
+        F=2*samples[7]/H;SIZE[n][0]=H;samples=null;$('panel').hidden=true;say('Calibrated');
+        try{localStorage.setItem('ps_cal',JSON.stringify({F,n,H}))}catch(e){}}}
+    const hit=found.filter(o=>o.path).sort((a,b)=>a.d-b.d)[0];
+    if(hit){near=hit;seen=now}else if(now-seen>700)near=null;
+  }catch(e){$('msg').textContent='Scan error: '+e.message}
+  setTimeout(scan,30);
+}
+
+function show(big,colour,msg){$('read').textContent=big;$('read').style.color=colour;$('msg').textContent=msg}
+function alerts(){
+  if(!on||samples)return;
+  const now=performance.now();
+  if(now-frame>2500){show('paused','#ff2b55','Not scanning. Stop walking.');if(now-saidAt>4000){say('Not scanning. Stop walking.');saidAt=now}return}
+  if(blocked){show('no view','#ffb13d','Camera blocked, too dark or facing a blank surface');
+    if(said!=='blind'||now-saidAt>5000){say('Camera view blocked');said='blind';saidAt=now}return}
+  if(!near||near.d>3){zone=0;said='';show('clear','#6ff6ff','No known object within 3 m. Walls and steps are not detected.');return}
+  const z=near.d<=limit?3:near.d<=2?2:1;
+  show(z===3?'STOP':dist(near.d),col(near.d),near.name+' ahead, '+dist(near.d));
+  if(z===3){if(zone!==3||now-saidAt>2000){tone(520,0);tone(520,.18);say('Stop');saidAt=now}}
+  else if((z>zone||near.name!==said)&&now-saidAt>2500||now-saidAt>6000){
+    tone(z===2?660:880,0);say((z===2?'Object nearby. ':'')+near.name+', '+spoken(near.d));saidAt=now}
+  zone=z;said=near.name;
+}
+
+const vs='attribute vec2 p;varying vec2 q;void main(){q=p*.5+.5;gl_Position=vec4(p,0.,1.);}';
+const fs=`precision highp float;varying vec2 q;uniform sampler2D s;uniform vec2 k,px,res;uniform float t;uniform vec3 tint;
+float L(vec2 u){return dot(texture2D(s,u).rgb,vec3(.3,.6,.1));}
+void main(){
+vec2 u=(vec2(q.x,1.-q.y)-.5)*k+.5;
+float a=L(u+px*vec2(-1,-1)),b=L(u+px*vec2(0,-1)),c=L(u+px*vec2(1,-1)),d=L(u+px*vec2(-1,0)),e=L(u+px*vec2(1,0)),f=L(u+px*vec2(-1,1)),g=L(u+px*vec2(0,1)),h=L(u+px);
+float edge=smoothstep(.12,.55,length(vec2(c+2.*e+h-a-2.*d-f,f+2.*g+h-a-2.*b-c)));
+float y=1.-fract(t*.35);float dy=q.y-y;
+float wake=dy>0.?exp(-dy*7.):0.;float line=exp(-abs(dy)*res.y*.35);
+vec2 m=abs(fract(q*res/36.)-.5);float dots=step(length(m),.045);
+vec3 col=texture2D(s,u).rgb*vec3(.38,.5,.62);
+col+=tint*(edge*(.18+1.3*wake)+line*.9+dots*wake*.7);
+gl_FragColor=vec4(col,1.);}`;
+let U={};
+if(gl){const pr=gl.createProgram();
+  [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]].forEach(([type,src])=>{const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);gl.attachShader(pr,sh)});
+  gl.linkProgram(pr);gl.useProgram(pr);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+  [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T].forEach(n=>gl.texParameteri(gl.TEXTURE_2D,n,gl.CLAMP_TO_EDGE));
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  ['k','px','res','t','tint'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
+}
+
+function draw(ms){
+  requestAnimationFrame(draw);
+  const p=Math.min(devicePixelRatio||1,3),W=Math.round(innerWidth*p),H=Math.round(innerHeight*p);
+  if(c.width!==W||c.height!==H){c.width=glc.width=W;c.height=glc.height=H}
+  g.clearRect(0,0,W,H);
+  if(!on)return;
+  const vw=v.videoWidth,vh=v.videoHeight,s=Math.max(W/vw,H/vh),ox=(W-vw*s)/2,oy=(H-vh*s)/2;
+  const tint=near&&near.d<=limit?[1,.1,.3]:near&&near.d<=2?[1,.65,.2]:[.35,.95,1];
+  if(gl){gl.viewport(0,0,W,H);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,v);
+    gl.uniform2f(U.k,W/(vw*s),H/(vh*s));gl.uniform2f(U.px,1.2/vw,1.2/vh);gl.uniform2f(U.res,W/p,H/p);
+    gl.uniform1f(U.t,ms/1000);gl.uniform3fv(U.tint,tint);gl.drawArrays(gl.TRIANGLES,0,3)}
+  else g.drawImage(v,ox,oy,vw*s,vh*s);
+  for(const o of list){
+    const t=[ox+o.x*s,oy+o.y*s,o.w*s,o.h*s];o.box=o.box?o.box.map((n,i)=>n+(t[i]-n)*.25):t;
+    const[x,y,w,h]=o.box,k=Math.min(w,h)*.14,colr=o.path?col(o.d):'#7a93a3';
+    g.strokeStyle=g.fillStyle=g.shadowColor=colr;g.shadowBlur=8*p;g.lineWidth=1.5*p;
+    for(const[a,b,i,j]of[[x,y,1,1],[x+w,y,-1,1],[x,y+h,1,-1],[x+w,y+h,-1,-1]]){g.beginPath();g.moveTo(a+i*k,b);g.lineTo(a,b);g.lineTo(a,b+j*k);g.stroke()}
+    g.font=`400 ${13*p}px Oxanium,system-ui`;g.fillText(o.name.toUpperCase()+'  '+dist(o.d),Math.max(8*p,x+4*p),Math.max(90*p,y-8*p));
+    if(o.path){const cx=x+w/2,cy=y+h/2,r=26*p;g.lineWidth=p;
+      for(let i=0;i<3;i++){g.beginPath();g.arc(cx,cy,r,ms/700+i*2.09,ms/700+i*2.09+1.3);g.stroke()}
+      g.beginPath();g.arc(cx,cy,2.5*p,0,7);g.fill()}
+  }
+  g.shadowBlur=0;
+  if(near&&near.d<=limit){g.strokeStyle='#ff2b55';g.lineWidth=6*p;g.globalAlpha=.5+.5*Math.sin(ms/160);g.strokeRect(0,0,W,H);g.globalAlpha=1}
+}
+requestAnimationFrame(draw);
+
+const low=document.createElement('canvas'),lg=low.getContext('2d',{willReadFrequently:true});low.width=90;low.height=160;
+setInterval(()=>{if(!on)return;lg.drawImage(v,0,0,90,160);const d=lg.getImageData(0,0,90,160).data;let sum=0,light=0;
+  for(let i=0;i<d.length-4;i+=4){sum+=Math.abs(d[i+1]-d[i+5]);light+=d[i+1]}
+  dull=sum/14400<2||light/14400<20?dull+1:0;blocked=dull>=4},250);
+
+$('go').onclick=async()=>{
+  if(on)return location.reload();
+  try{
+    ac=new(window.AudioContext||window.webkitAudioContext)();ac.resume();
+    if(navigator.audioSession)navigator.audioSession.type='playback';
+    say('Path sense starting');show('…','#6ff6ff','Opening camera');
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}}});
+    await v.play();show('…','#6ff6ff','Loading the AI model. Keep the internet on.');
+    model=await cocoSsd.load();
+    try{await navigator.wakeLock.request('screen')}catch(e){}
+    on=true;frame=performance.now();$('go').textContent='Stop';$('state').textContent='SCANNING';
+    scan();setInterval(alerts,100);
+  }catch(e){show('error','#ff2b55','Could not start: '+e.message+'. Use the https link and allow the camera.')}
+};
+$('cal').onclick=()=>{if(!on){$('msg').textContent='Tap Start first, then Calibrate.';return}$('panel').hidden=!$('panel').hidden;samples=null};
+$('meas').onclick=()=>{const H=+$('ht').value;if(!(H>=10&&H<=220)){$('msg').textContent='Enter the real height in cm, from 10 to 220.';return}samples=[]};
+$('lim').onclick=()=>{limit=limit===.6?.8:limit===.8?1:.6;$('lim').textContent='Stop at '+Math.round(limit*100)+' cm'};
+</script>
+</body>
+</html>
